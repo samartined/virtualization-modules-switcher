@@ -1,5 +1,9 @@
 #!/bin/bash
 
+# Exit on error, undefined variables, and pipe failures
+# Note: Some functions need to handle errors manually, so we use set +e temporarily where needed
+set -euo pipefail
+
 # =============================================================================
 # SCRIPT TO MANAGE VIRTUALIZATION MODULES
 # =============================================================================
@@ -16,25 +20,150 @@ readonly KVM="kvm"
 readonly VIRTUALBOX="virtualbox"
 readonly VMWARE="vmware"
 
+# Global verbose flag
+VERBOSE="${VERBOSE:-false}"
+
+# =============================================================================
+# SIGNAL HANDLING
+# =============================================================================
+
+# Function to handle script interruption (Ctrl+C)
+# Exit code 130 is standard for SIGINT (Ctrl+C)
+cleanup_on_exit() {
+    echo "" >&2
+    exit 130
+}
+
+# Set up signal handlers for clean interruption
+trap 'cleanup_on_exit' INT TERM
+
+# =============================================================================
+# UTILITY FUNCTIONS
+# =============================================================================
+
+# Log verbose messages if verbose mode is enabled
+# Usage: log_verbose "message"
+log_verbose() {
+    if [ "$VERBOSE" = true ]; then
+        echo "[VERBOSE] $1" >&2
+    fi
+}
+
+# Log error messages
+# Usage: log_error "message"
+log_error() {
+    echo "ERROR: $1" >&2
+}
+
+# Execute command with optional error suppression based on verbose mode
+# Usage: run_cmd_silent "command" [description]
+run_cmd_silent() {
+    local cmd="$1"
+    local desc="${2:-}"
+    
+    if [ "$VERBOSE" = true ] && [ -n "$desc" ]; then
+        log_verbose "Executing: $desc"
+    fi
+    
+    # For commands that may fail intentionally (like modprobe -r), suppress errors
+    eval "$cmd" 2>/dev/null || true
+}
+
+# Execute command with error handling
+# Usage: run_cmd "command" [error_message]
+run_cmd() {
+    local cmd="$1"
+    local error_msg="${2:-Command failed}"
+    
+    if [ "$VERBOSE" = true ]; then
+        log_verbose "Executing: $cmd"
+    fi
+    
+    if ! eval "$cmd"; then
+        log_error "$error_msg"
+        return 1
+    fi
+    return 0
+}
+
+# Check if a command exists
+# Usage: command_exists "command_name"
+command_exists() {
+    command -v "$1" &>/dev/null
+}
+
+# Validate that required system commands are available
+# Returns 0 if all commands exist, 1 otherwise
+validate_prerequisites() {
+    local missing_commands=()
+    local required_commands=("modprobe" "lsmod" "modinfo")
+    
+    for cmd in "${required_commands[@]}"; do
+        if ! command_exists "$cmd"; then
+            missing_commands+=("$cmd")
+        fi
+    done
+    
+    if [ ${#missing_commands[@]} -gt 0 ]; then
+        log_error "Missing required commands: ${missing_commands[*]}"
+        echo "Please install the required tools to use this script." >&2
+        return 1
+    fi
+    
+    log_verbose "All prerequisites validated"
+    return 0
+}
+
+# Check if user has sudo privileges
+# Returns 0 if sudo is available and user has privileges, 1 otherwise
+check_sudo_privileges() {
+    if ! command_exists sudo; then
+        log_error "sudo command not found. This script requires sudo privileges."
+        return 1
+    fi
+    
+    # Test sudo access (non-interactive)
+    set +e
+    if sudo -n true 2>/dev/null; then
+        set -e
+        log_verbose "Sudo privileges confirmed"
+    else
+        set -e
+        # If non-interactive fails, check if we can prompt
+        log_verbose "Sudo access will be requested when needed"
+    fi
+    
+    return 0
+}
+
 # =============================================================================
 # ARCHITECTURE DETECTION FUNCTIONS
-# ================================
+# =============================================================================
 
 # Function to detect CPU vendor
+# Returns: "intel", "amd", or "unknown"
+# Exit code: 0 if detected, 1 if unknown
 detect_cpu_vendor() {
     if [ -f /proc/cpuinfo ]; then
+        set +e
         if grep -q "GenuineIntel" /proc/cpuinfo 2>/dev/null; then
+            set -e
             echo "intel"
             return 0
         elif grep -q "AuthenticAMD" /proc/cpuinfo 2>/dev/null; then
+            set -e
             echo "amd"
             return 0
         fi
+        set -e
     fi
 
     # Fallback: try to detect via lscpu
-    if command -v lscpu &>/dev/null; then
-        local vendor=$(lscpu 2>/dev/null | grep -i "vendor id" | awk '{print $3}')
+    if command_exists lscpu; then
+        set +e
+        local vendor
+        vendor="$(lscpu 2>/dev/null | grep -i "vendor id" | awk '{print $3}')"
+        set -e
         case "$vendor" in
         GenuineIntel)
             echo "intel"
@@ -56,12 +185,23 @@ detect_cpu_vendor() {
 # =============================================================================
 
 # Validate module combinations
-# Return 0 if the combination is valid, 1 otherwise
+# Args: module names as separate arguments
+# Returns: 0 if the combination is valid, 1 otherwise
 validate_module_combination() {
     local modules=("$@")
 
     # Validate module combinations
-    if [[ " ${modules[@]} " =~ " $KVM " ]] && [ ${#modules[@]} -gt 1 ]; then
+    # Check if KVM is in the array and if there are other modules
+    local has_kvm=false
+    local module_count=0
+    for module in "${modules[@]}"; do
+        module_count=$((module_count + 1))
+        if [ "$module" = "$KVM" ]; then
+            has_kvm=true
+        fi
+    done
+    
+    if [ "$has_kvm" = true ] && [ $module_count -gt 1 ]; then
         print_validation_error
         return 1
     fi
@@ -70,6 +210,7 @@ validate_module_combination() {
 }
 
 # Print error message for invalid module combination
+# No arguments, uses global SCRIPT_NAME
 print_validation_error() {
     echo "ERROR: -kv (--kvm) cannot be combined with -vb (--virtualbox) or -vm (--vmware)" >&2
     echo "KVM must be enabled alone." >&2
@@ -82,46 +223,42 @@ print_validation_error() {
 # =============================================================================
 
 # Function to enable kvm module
+# Returns: 0 on success, 1 on failure
 enable_kvm() {
     echo "Enabling kvm module..."
 
-    # Stop vmware services
-    sudo systemctl stop vmware 2>/dev/null
-    sudo systemctl stop vmware-workstation-server 2>/dev/null
-    sudo /etc/init.d/vmware stop 2>/dev/null
+    # Stop vmware services (may fail if services don't exist)
+    run_cmd_silent "sudo systemctl stop vmware" "Stopping VMware service"
+    run_cmd_silent "sudo systemctl stop vmware-workstation-server" "Stopping VMware Workstation Server"
+    run_cmd_silent "sudo /etc/init.d/vmware stop" "Stopping VMware (init.d)"
 
-    # Remove vmware modules
-    sudo modprobe -r vmnet 2>/dev/null
-    sudo modprobe -r vmmon 2>/dev/null
+    # Remove vmware modules (may fail if modules not loaded)
+    run_cmd_silent "sudo modprobe -r vmnet" "Removing vmnet module"
+    run_cmd_silent "sudo modprobe -r vmmon" "Removing vmmon module"
 
-    # Stop virtualbox services
-    sudo modprobe -r vboxdrv 2>/dev/null
-    sudo modprobe -r vboxnetflt 2>/dev/null
-    sudo modprobe -r vboxnetadp 2>/dev/null
+    # Stop virtualbox modules (may fail if modules not loaded)
+    run_cmd_silent "sudo modprobe -r vboxdrv" "Removing vboxdrv module"
+    run_cmd_silent "sudo modprobe -r vboxnetflt" "Removing vboxnetflt module"
+    run_cmd_silent "sudo modprobe -r vboxnetadp" "Removing vboxnetadp module"
 
     # Enable kvm module
-    sudo modprobe kvm
-    if [ $? -ne 0 ]; then
-        echo "ERROR: Failed to enable kvm module. Please check if kvm is supported by your CPU." >&2
+    if ! run_cmd "sudo modprobe kvm" "Failed to enable kvm module. Please check if kvm is supported by your CPU."; then
         return 1
     fi
 
     # Detect CPU vendor and load appropriate module
-    local vendor=$(detect_cpu_vendor)
+    local vendor
+    vendor="$(detect_cpu_vendor)"
     if [ "$vendor" = "intel" ]; then
-        sudo modprobe kvm_intel
-        if [ $? -ne 0 ]; then
-            echo "ERROR: Failed to load kvm_intel module" >&2
+        if ! run_cmd "sudo modprobe kvm_intel" "Failed to load kvm_intel module"; then
             return 1
         fi
     elif [ "$vendor" = "amd" ]; then
-        sudo modprobe kvm_amd
-        if [ $? -ne 0 ]; then
-            echo "ERROR: Failed to load kvm_amd module" >&2
+        if ! run_cmd "sudo modprobe kvm_amd" "Failed to load kvm_amd module"; then
             return 1
         fi
     else
-        echo "ERROR: Could not detect CPU vendor. Please enable kvm manually." >&2
+        log_error "Could not detect CPU vendor. Please enable kvm manually."
         return 1
     fi
 
@@ -131,30 +268,25 @@ enable_kvm() {
 }
 
 # Function to enable virtualbox module
+# Returns: 0 on success, 1 on failure
 enable_virtualbox() {
     echo "Enabling virtualbox module..."
 
-    # Stop kvm module
-    sudo modprobe -r kvm 2>/dev/null
-    sudo modprobe -r kvm_intel 2>/dev/null
-    sudo modprobe -r kvm_amd 2>/dev/null
+    # Stop kvm modules (may fail if modules not loaded)
+    run_cmd_silent "sudo modprobe -r kvm" "Removing kvm module"
+    run_cmd_silent "sudo modprobe -r kvm_intel" "Removing kvm_intel module"
+    run_cmd_silent "sudo modprobe -r kvm_amd" "Removing kvm_amd module"
 
     # Enable virtualbox module
-    sudo modprobe vboxdrv
-    if [ $? -ne 0 ]; then
-        echo "ERROR: Failed to load vboxdrv module" >&2
+    if ! run_cmd "sudo modprobe vboxdrv" "Failed to load vboxdrv module"; then
         return 1
     fi
 
-    sudo modprobe vboxnetflt
-    if [ $? -ne 0 ]; then
-        echo "ERROR: Failed to load vboxnetflt module" >&2
+    if ! run_cmd "sudo modprobe vboxnetflt" "Failed to load vboxnetflt module"; then
         return 1
     fi
 
-    sudo modprobe vboxnetadp
-    if [ $? -ne 0 ]; then
-        echo "ERROR: Failed to load vboxnetadp module" >&2
+    if ! run_cmd "sudo modprobe vboxnetadp" "Failed to load vboxnetadp module"; then
         return 1
     fi
 
@@ -164,24 +296,21 @@ enable_virtualbox() {
 }
 
 # Function to enable vmware module
+# Returns: 0 on success, 1 on failure
 enable_vmware() {
     echo "Enabling vmware module..."
 
-    # Stop kvm module
-    sudo modprobe -r kvm 2>/dev/null
-    sudo modprobe -r kvm_intel 2>/dev/null
-    sudo modprobe -r kvm_amd 2>/dev/null
+    # Stop kvm modules (may fail if modules not loaded)
+    run_cmd_silent "sudo modprobe -r kvm" "Removing kvm module"
+    run_cmd_silent "sudo modprobe -r kvm_intel" "Removing kvm_intel module"
+    run_cmd_silent "sudo modprobe -r kvm_amd" "Removing kvm_amd module"
 
     # Enable vmware module
-    sudo modprobe vmmon
-    if [ $? -ne 0 ]; then
-        echo "ERROR: Failed to load vmmon module" >&2
+    if ! run_cmd "sudo modprobe vmmon" "Failed to load vmmon module"; then
         return 1
     fi
 
-    sudo modprobe vmnet
-    if [ $? -ne 0 ]; then
-        echo "ERROR: Failed to load vmnet module" >&2
+    if ! run_cmd "sudo modprobe vmnet" "Failed to load vmnet module"; then
         return 1
     fi
 
@@ -195,6 +324,8 @@ enable_vmware() {
 # =============================================================================
 
 # Function to list all installed virtualization modules
+# No arguments
+# Returns: 0 always
 list_modules() {
     echo "=== Installed Virtualization Modules ==="
     echo ""
@@ -202,6 +333,7 @@ list_modules() {
     # Check KVM modules
     echo "KVM Modules:"
     local kvm_found=false
+    set +e
     if modinfo kvm &>/dev/null; then
         echo "  ✓ kvm"
         kvm_found=true
@@ -214,6 +346,7 @@ list_modules() {
         echo "  ✓ kvm_amd"
         kvm_found=true
     fi
+    set -e
     if [ "$kvm_found" = false ]; then
         echo "  ✗ No KVM modules found"
     fi
@@ -222,6 +355,7 @@ list_modules() {
     # Check VirtualBox modules
     echo "VirtualBox Modules:"
     local vbox_found=false
+    set +e
     if modinfo vboxdrv &>/dev/null; then
         echo "  ✓ vboxdrv"
         vbox_found=true
@@ -234,6 +368,7 @@ list_modules() {
         echo "  ✓ vboxnetadp"
         vbox_found=true
     fi
+    set -e
     if [ "$vbox_found" = false ]; then
         echo "  ✗ No VirtualBox modules found"
     fi
@@ -242,33 +377,54 @@ list_modules() {
     # Check VMware modules
     echo "VMware Modules:"
     local vmware_found=false
-    local kernel_version=$(uname -r)
+    local kernel_version
+    kernel_version="$(uname -r)"
 
-    # Check for vmmon module
-    # Try modinfo first (works for some installations)
-    if modinfo vmmon &>/dev/null; then
-        echo "  ✓ vmmon"
-        vmware_found=true
-    # If modinfo fails, check for module file directly (works for other installations)
-    elif [ -f "/lib/modules/$kernel_version/misc/vmmon.ko" ] ||
-        find /lib/modules -name "vmmon.ko" 2>/dev/null | grep -q .; then
+    # Helper function to check if VMware module exists
+    check_vmware_module() {
+        local module_name="$1"
+        set +e
+        # Try modinfo first (works for some installations)
+        if modinfo "$module_name" &>/dev/null; then
+            set -e
+            return 0
+        fi
+        set -e
+        # Check for module file directly (works for other installations)
+        if [ -f "/lib/modules/$kernel_version/misc/${module_name}.ko" ]; then
+            return 0
+        fi
+        set +e
+        if find /lib/modules -name "${module_name}.ko" 2>/dev/null | grep -q .; then
+            set -e
+            return 0
+        fi
+        set -e
+        return 1
+    }
+
+    # Check for vmmon and vmnet modules
+    if check_vmware_module vmmon; then
         echo "  ✓ vmmon"
         vmware_found=true
     fi
 
-    if modinfo vmnet &>/dev/null; then
-        echo "  ✓ vmnet"
-        vmware_found=true
-    elif [ -f "/lib/modules/$kernel_version/misc/vmnet.ko" ] ||
-        find /lib/modules -name "vmnet.ko" 2>/dev/null | grep -q .; then
+    if check_vmware_module vmnet; then
         echo "  ✓ vmnet"
         vmware_found=true
     fi
 
+    # Last resort: check for VMware installation via services/binaries
     if [ "$vmware_found" = false ]; then
-        if systemctl list-unit-files 2>/dev/null | grep -q "vmware.service" ||
-            command -v vmware &>/dev/null ||
-            command -v vmware-workstation &>/dev/null; then
+        set +e
+        local has_service=false
+        if systemctl list-unit-files 2>/dev/null | grep -q "vmware.service"; then
+            has_service=true
+        fi
+        set -e
+        if [ "$has_service" = true ] || \
+           command_exists vmware || \
+           command_exists vmware-workstation; then
             echo "  ✓ VMware installed (modules may need compilation)"
             vmware_found=true
         fi
@@ -280,17 +436,26 @@ list_modules() {
 }
 
 # Function to show status of all virtualization modules
+# No arguments
+# Returns: 0 always
 show_status() {
     echo "=== Virtualization Modules Status ==="
     echo ""
 
     # Check KVM status
     echo "KVM:"
-    if lsmod | grep -q "^kvm"; then
+    local kvm_loaded=false
+    local lsmod_output
+    lsmod_output="$(lsmod)"
+    if echo "$lsmod_output" | grep -q "^kvm"; then
+        kvm_loaded=true
+    fi
+    
+    if [ "$kvm_loaded" = true ]; then
         local kvm_type=""
-        if lsmod | grep -q "^kvm_intel"; then
+        if echo "$lsmod_output" | grep -q "^kvm_intel"; then
             kvm_type="Intel"
-        elif lsmod | grep -q "^kvm_amd"; then
+        elif echo "$lsmod_output" | grep -q "^kvm_amd"; then
             kvm_type="AMD"
         fi
         if [ -n "$kvm_type" ]; then
@@ -298,7 +463,7 @@ show_status() {
         else
             echo "  Status: ✓ Loaded (generic)"
         fi
-        lsmod | grep "^kvm" | awk '{printf "    - %s (size: %s, used by: %s)\n", $1, $2, $3}'
+        echo "$lsmod_output" | grep "^kvm" | awk '{printf "    - %s (size: %s, used by: %s)\n", $1, $2, $3}'
     else
         echo "  Status: ✗ Not loaded"
     fi
@@ -306,9 +471,14 @@ show_status() {
 
     # Check VirtualBox status
     echo "VirtualBox:"
-    if lsmod | grep -q "^vboxdrv"; then
+    local vbox_loaded=false
+    if echo "$lsmod_output" | grep -q "^vboxdrv"; then
+        vbox_loaded=true
+    fi
+    
+    if [ "$vbox_loaded" = true ]; then
         echo "  Status: ✓ Loaded"
-        lsmod | grep "^vbox" | awk '{printf "    - %s (size: %s, used by: %s)\n", $1, $2, $3}'
+        echo "$lsmod_output" | grep "^vbox" | awk '{printf "    - %s (size: %s, used by: %s)\n", $1, $2, $3}'
     else
         echo "  Status: ✗ Not loaded"
     fi
@@ -316,9 +486,14 @@ show_status() {
 
     # Check VMware status
     echo "VMware:"
-    if lsmod | grep -q "^vmmon"; then
+    local vmware_loaded=false
+    if echo "$lsmod_output" | grep -q "^vmmon"; then
+        vmware_loaded=true
+    fi
+    
+    if [ "$vmware_loaded" = true ]; then
         echo "  Status: ✓ Loaded"
-        lsmod | grep "^vm" | awk '{printf "    - %s (size: %s, used by: %s)\n", $1, $2, $3}'
+        echo "$lsmod_output" | grep "^vm" | awk '{printf "    - %s (size: %s, used by: %s)\n", $1, $2, $3}'
     else
         echo "  Status: ✗ Not loaded"
     fi
@@ -327,13 +502,27 @@ show_status() {
     # Summary
     echo "Summary:"
     local loaded_count=0
-    if lsmod | grep -q "^kvm"; then
+    local kvm_check=false
+    local vbox_check=false
+    local vmware_check=false
+    
+    if echo "$lsmod_output" | grep -q "^kvm"; then
+        kvm_check=true
+    fi
+    if echo "$lsmod_output" | grep -q "^vboxdrv"; then
+        vbox_check=true
+    fi
+    if echo "$lsmod_output" | grep -q "^vmmon"; then
+        vmware_check=true
+    fi
+    
+    if [ "$kvm_check" = true ]; then
         loaded_count=$((loaded_count + 1))
     fi
-    if lsmod | grep -q "^vboxdrv"; then
+    if [ "$vbox_check" = true ]; then
         loaded_count=$((loaded_count + 1))
     fi
-    if lsmod | grep -q "^vmmon"; then
+    if [ "$vmware_check" = true ]; then
         loaded_count=$((loaded_count + 1))
     fi
 
@@ -346,7 +535,9 @@ show_status() {
     fi
 }
 
-# Function to show help
+# Function to show help message
+# No arguments
+# Uses global SCRIPT_NAME
 show_help() {
     cat <<EOF
 Usage: $SCRIPT_NAME [OPTIONS]
@@ -355,7 +546,7 @@ Manage virtualization modules (KVM, VirtualBox, VMware) on Linux systems.
 
 OPTIONS:
     -h, --help              Display this help message and exit
-    -v, --verbose           Enable verbose output (currently not implemented)
+    -v, --verbose           Enable verbose output
     -kv, --kvm              Enable KVM module and disable other virtualization modules
     -vb, --virtualbox       Enable VirtualBox modules and disable KVM
     -vm, --vmware           Enable VMware modules and disable KVM
@@ -389,8 +580,19 @@ EOF
 # MAIN FUNCTION
 # =============================================================================
 
+# Main function
+# Args: command line arguments
+# Returns: 0 on success, 1 on error
 main() {
     local modules=()
+    
+    # Validate prerequisites before proceeding
+    if ! validate_prerequisites; then
+        exit 1
+    fi
+    
+    # Check sudo privileges (warning only, will prompt when needed)
+    check_sudo_privileges || true
 
     # Process command line arguments
     while [[ $# -gt 0 ]]; do
